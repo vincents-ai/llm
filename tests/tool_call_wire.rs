@@ -9,7 +9,9 @@
 
 use serde::Deserialize;
 use serde_json::json;
-use vincents_llm::types::{ChatMessage, FunctionCall, ToolCall};
+use vincents_llm::types::{
+    ChatMessage, CodeInterpreterCall, CustomFunctionCall, FunctionCall, RetrievalCall, ToolCall,
+};
 
 fn only_call(message: ChatMessage) -> ToolCall {
     match message {
@@ -113,4 +115,106 @@ fn a_tool_call_round_trips_through_serde() {
     let decoded: ChatMessage =
         serde_json::from_value(encoded).expect("what we serialize must parse back");
     assert_eq!(decoded, original);
+}
+
+#[test]
+fn the_standard_shape_round_trips_and_writes_the_openai_bytes() {
+    let call = ToolCall::Function(FunctionCall::Custom(CustomFunctionCall {
+        id: Some("call_1".to_string()),
+        name: "file_ls".to_string(),
+        arguments: "{\"path\":\".\"}".to_string(),
+    }));
+
+    let encoded = serde_json::to_string(&call).expect("a tool call must serialize");
+    assert!(
+        encoded.contains("\"type\":\"function\""),
+        "the type tag must be `function`: {encoded}"
+    );
+    assert!(
+        encoded.contains("\"function\":{"),
+        "the payload must be nested under `function`: {encoded}"
+    );
+    assert!(
+        !encoded.contains("\"type\":\"custom\""),
+        "the legacy tag must never be written: {encoded}"
+    );
+
+    let decoded: ToolCall = serde_json::from_str(&encoded).expect("what we write must parse");
+    assert_eq!(decoded, call);
+}
+
+#[test]
+fn the_legacy_internal_shape_still_parses() {
+    let call: ToolCall = serde_json::from_value(json!({
+        "type": "custom",
+        "name": "x",
+        "arguments": "{}"
+    }))
+    .expect("the legacy flat shape must keep parsing");
+
+    match call {
+        ToolCall::Function(FunctionCall::Custom(call)) => {
+            assert_eq!(call.id, None);
+            assert_eq!(call.name, "x");
+            assert_eq!(call.arguments, "{}");
+        }
+        other => panic!("expected a custom function call, got {other:?}"),
+    }
+}
+
+#[test]
+fn arguments_are_preserved_verbatim() {
+    let arguments = "{\n  \"path\": \".\",\n  \"flag\": true\n}";
+    let call: ToolCall = serde_json::from_value(json!({
+        "id": "call_1",
+        "type": "function",
+        "function": { "name": "file_ls", "arguments": arguments }
+    }))
+    .expect("the standard shape must parse");
+
+    match call {
+        ToolCall::Function(FunctionCall::Custom(call)) => {
+            assert_eq!(call.arguments, arguments, "arguments must not be re-encoded")
+        }
+        other => panic!("expected a custom function call, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_tool_call_id_is_optional() {
+    let call: ToolCall = serde_json::from_value(json!({
+        "type": "function",
+        "function": { "name": "x", "arguments": "{}" }
+    }))
+    .expect("a tool call without an id must parse");
+
+    let encoded = serde_json::to_value(&call).expect("it must serialize");
+    assert!(
+        encoded.get("id").is_none(),
+        "an absent id must stay absent, got: {encoded}"
+    );
+
+    let decoded: ToolCall = serde_json::from_value(encoded).expect("it must parse back");
+    assert_eq!(decoded, call);
+}
+
+#[test]
+fn code_and_retrieval_variants_round_trip() {
+    let code = ToolCall::Function(FunctionCall::Code(CodeInterpreterCall {
+        code: "print(1)".to_string(),
+        stdin: Some("input".to_string()),
+    }));
+    let encoded = serde_json::to_value(&code).expect("code must serialize");
+    assert_eq!(encoded["type"], "code_interpreter");
+    let decoded: ToolCall = serde_json::from_value(encoded).expect("code must parse back");
+    assert_eq!(decoded, code);
+
+    let retrieval = ToolCall::Function(FunctionCall::Retrieval(RetrievalCall {
+        query: "rust serde".to_string(),
+        max_results: Some(3),
+    }));
+    let encoded = serde_json::to_value(&retrieval).expect("retrieval must serialize");
+    assert_eq!(encoded["type"], "retrieval");
+    let decoded: ToolCall = serde_json::from_value(encoded).expect("retrieval must parse back");
+    assert_eq!(decoded, retrieval);
 }

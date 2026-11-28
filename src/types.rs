@@ -635,14 +635,27 @@ impl Serialize for ToolCall {
         use serde::ser::Error as _;
 
         let value = match self {
-            ToolCall::Function(FunctionCall::Custom(call)) => serde_json::json!({
-                "id": call.id.clone().unwrap_or_default(),
-                "type": "function",
-                "function": {
-                    "name": call.name,
-                    "arguments": call.arguments,
-                },
-            }),
+            ToolCall::Function(FunctionCall::Custom(call)) => {
+                let mut envelope = serde_json::Map::new();
+                // `id` is optional on the wire. Omitting an absent id keeps a
+                // parse/serialize round-trip lossless; an empty string would
+                // turn `None` into `Some("")`.
+                if let Some(id) = &call.id {
+                    envelope.insert("id".to_string(), serde_json::Value::String(id.clone()));
+                }
+                envelope.insert(
+                    "type".to_string(),
+                    serde_json::Value::String("function".to_string()),
+                );
+                envelope.insert(
+                    "function".to_string(),
+                    serde_json::json!({
+                        "name": call.name,
+                        "arguments": call.arguments,
+                    }),
+                );
+                serde_json::Value::Object(envelope)
+            }
             ToolCall::Function(FunctionCall::Code(call)) => {
                 let mut value =
                     serde_json::to_value(call).map_err(S::Error::custom)?;
@@ -710,12 +723,62 @@ impl<'de> Deserialize<'de> for ToolCall {
                     },
                 )))
             }
-            Some("code_interpreter") => serde_json::from_value(value)
-                .map(|call| ToolCall::Function(FunctionCall::Code(call)))
-                .map_err(D::Error::custom),
-            Some("retrieval") => serde_json::from_value(value)
-                .map(|call| ToolCall::Function(FunctionCall::Retrieval(call)))
-                .map_err(D::Error::custom),
+            // The legacy flat shape written by deriving serde on the
+            // internally-tagged enum: `{"type":"custom","name":…,"arguments":…}`.
+            // Something may still emit it, so it must keep parsing even though
+            // only the standard nested shape is ever written.
+            Some("custom") => {
+                let name = object
+                    .get("name")
+                    .and_then(|name| name.as_str())
+                    .ok_or_else(|| D::Error::custom("a custom tool call has no `name`"))?
+                    .to_string();
+                let arguments = match object.get("arguments") {
+                    Some(serde_json::Value::String(text)) => text.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                Ok(ToolCall::Function(FunctionCall::Custom(
+                    CustomFunctionCall {
+                        id,
+                        name,
+                        arguments,
+                    },
+                )))
+            }
+            // `code_interpreter` is the OpenAI name; `code` is the tag the
+            // derived `FunctionCall` enum would have produced. Accept both.
+            Some("code_interpreter") | Some("code") => {
+                let code = object
+                    .get("code")
+                    .and_then(|code| code.as_str())
+                    .ok_or_else(|| D::Error::custom("a code tool call has no `code`"))?
+                    .to_string();
+                let stdin = object
+                    .get("stdin")
+                    .and_then(|stdin| stdin.as_str())
+                    .map(str::to_string);
+                Ok(ToolCall::Function(FunctionCall::Code(
+                    CodeInterpreterCall { code, stdin },
+                )))
+            }
+            Some("retrieval") => {
+                let query = object
+                    .get("query")
+                    .and_then(|query| query.as_str())
+                    .ok_or_else(|| D::Error::custom("a retrieval tool call has no `query`"))?
+                    .to_string();
+                let max_results = object
+                    .get("max_results")
+                    .and_then(|max| max.as_u64())
+                    .map(|max| max as u32);
+                Ok(ToolCall::Function(FunctionCall::Retrieval(
+                    RetrievalCall {
+                        query,
+                        max_results,
+                    },
+                )))
+            }
             Some(other) => Err(D::Error::custom(format!(
                 "unsupported tool call type `{other}`"
             ))),

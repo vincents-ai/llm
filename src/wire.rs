@@ -41,7 +41,7 @@ use serde_json::{json, Map, Value};
 
 use crate::error::LLMError;
 use crate::types::{
-    ChatCompletionRequest, ChatMessage, CustomFunctionCall, FunctionCall, MessageContent,
+    ChatCompletionRequest, ChatMessage, MessageContent,
     ToolCall, ToolChoice, ToolDefinition,
 };
 
@@ -800,23 +800,10 @@ pub(crate) fn parse_assistant_message(msg: &Value) -> ChatMessage {
         .and_then(|tc| tc.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|tc| {
-                    let id = tc.get("id").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    let func = tc.get("function")?;
-                    let name = func.get("name")?.as_str()?.to_string();
-                    let arguments = func
-                        .get("arguments")
-                        .and_then(|a| a.as_str())
-                        .unwrap_or("{}")
-                        .to_string();
-                    Some(ToolCall::Function(FunctionCall::Custom(
-                        CustomFunctionCall {
-                            id,
-                            name,
-                            arguments,
-                        },
-                    )))
-                })
+                // One parser: `ToolCall` owns the envelope, including
+                // object-valued `arguments`. The old hand-rolled version here
+                // replaced them with "{}", which lost the call's content.
+                .filter_map(|tc| serde_json::from_value::<ToolCall>(tc.clone()).ok())
                 .collect::<Vec<_>>()
         });
 
